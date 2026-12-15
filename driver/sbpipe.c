@@ -9,6 +9,7 @@
 #include <linux/wait.h>
 #include <linux/uaccess.h>
 #include <linux/poll.h>
+#include <linux/minmax.h>
 
 #define NDEVS       2
 #define ATOMIC_MAX  64
@@ -46,24 +47,152 @@ static int sbpipe_open(struct inode *inode, struct file *filp)
 		container_of(inode->i_cdev, struct sbpipe_dev, cdev);
 
 	filp->private_data = dev;
+
+	if (mutex_lock_interruptible(&dev->lock))
+		return -ERESTARTSYS;
+
+	if (filp->f_mode & FMODE_READ)
+		dev->readers++;
+	if (filp->f_mode & FMODE_WRITE)
+		WRITE_ONCE(dev->writers, dev->writers + 1);
+
+	mutex_unlock(&dev->lock);
 	return stream_open(inode, filp);
 }
 
 static int sbpipe_release(struct inode *inode, struct file *filp)
 {
+	struct sbpipe_dev *dev = filp->private_data;
+
+	mutex_lock(&dev->lock);
+	if (filp->f_mode & FMODE_READ)
+		dev->readers--;
+	if (filp->f_mode & FMODE_WRITE) {
+		WRITE_ONCE(dev->writers, dev->writers - 1);
+		if (dev->writers == 0)
+			wake_up_interruptible(&dev->read_q);
+	}
+	mutex_unlock(&dev->lock);
 	return 0;
 }
 
 static ssize_t sbpipe_read(struct file *filp, char __user *ubuf,
 			   size_t count, loff_t *ppos)
 {
-	return 0;
+	struct sbpipe_dev *dev = filp->private_data;
+	size_t to_read, first, second;
+
+	if (count == 0)
+		return 0;
+
+	if (mutex_lock_interruptible(&dev->lock))
+		return -ERESTARTSYS;
+
+	while (dev->count == 0) {
+		if (dev->writers == 0) {
+			mutex_unlock(&dev->lock);
+			return 0; /* EOF */
+		}
+		if (filp->f_flags & O_NONBLOCK) {
+			mutex_unlock(&dev->lock);
+			return -EAGAIN;
+		}
+		mutex_unlock(&dev->lock);
+		if (wait_event_interruptible(dev->read_q,
+					     READ_ONCE(dev->count) > 0 ||
+					     READ_ONCE(dev->writers) == 0))
+			return -ERESTARTSYS;
+		if (mutex_lock_interruptible(&dev->lock))
+			return -ERESTARTSYS;
+	}
+
+	to_read = min(count, dev->count);
+	first = min(to_read, dev->cap - dev->head);
+	second = to_read - first;
+
+	if (copy_to_user(ubuf, dev->buf + dev->head, first)) {
+		mutex_unlock(&dev->lock);
+		return -EFAULT;
+	}
+	if (second > 0 && copy_to_user(ubuf + first, dev->buf, second)) {
+		mutex_unlock(&dev->lock);
+		return -EFAULT;
+	}
+
+	dev->head = (dev->head + to_read) % dev->cap;
+	WRITE_ONCE(dev->count, dev->count - to_read);
+
+	wake_up_interruptible(&dev->write_q);
+	mutex_unlock(&dev->lock);
+	return (ssize_t)to_read;
 }
 
 static ssize_t sbpipe_write(struct file *filp, const char __user *ubuf,
 			    size_t count, loff_t *ppos)
 {
-	return count;
+	struct sbpipe_dev *dev = filp->private_data;
+	size_t need, to_write, first, second;
+
+	if (count == 0)
+		return 0;
+
+	need = (count <= ATOMIC_MAX) ? count : 1;
+
+	if (mutex_lock_interruptible(&dev->lock))
+		return -ERESTARTSYS;
+
+	while (dev->cap - dev->count < need) {
+		if (filp->f_flags & O_NONBLOCK) {
+			mutex_unlock(&dev->lock);
+			return -EAGAIN;
+		}
+		mutex_unlock(&dev->lock);
+		if (wait_event_interruptible(dev->write_q,
+					     (dev->cap - READ_ONCE(dev->count)) >= need))
+			return -ERESTARTSYS;
+		if (mutex_lock_interruptible(&dev->lock))
+			return -ERESTARTSYS;
+	}
+
+	to_write = min(count, dev->cap - dev->count);
+	first = min(to_write, dev->cap - dev->tail);
+	second = to_write - first;
+
+	if (copy_from_user(dev->buf + dev->tail, ubuf, first)) {
+		mutex_unlock(&dev->lock);
+		return -EFAULT;
+	}
+	if (second > 0 && copy_from_user(dev->buf, ubuf + first, second)) {
+		mutex_unlock(&dev->lock);
+		return -EFAULT;
+	}
+
+	dev->tail = (dev->tail + to_write) % dev->cap;
+	WRITE_ONCE(dev->count, dev->count + to_write);
+
+	wake_up_interruptible(&dev->read_q);
+	mutex_unlock(&dev->lock);
+	return (ssize_t)to_write;
+}
+
+static __poll_t sbpipe_poll(struct file *filp, poll_table *wait)
+{
+	struct sbpipe_dev *dev = filp->private_data;
+	__poll_t mask = 0;
+
+	poll_wait(filp, &dev->read_q, wait);
+	poll_wait(filp, &dev->write_q, wait);
+
+	mutex_lock(&dev->lock);
+	if (dev->count > 0)
+		mask |= EPOLLIN | EPOLLRDNORM;
+	if (dev->writers == 0)
+		mask |= EPOLLHUP;
+	if (dev->cap - dev->count > 0)
+		mask |= EPOLLOUT | EPOLLWRNORM;
+	mutex_unlock(&dev->lock);
+
+	return mask;
 }
 
 static const struct file_operations sbpipe_fops = {
@@ -72,6 +201,7 @@ static const struct file_operations sbpipe_fops = {
 	.release = sbpipe_release,
 	.read    = sbpipe_read,
 	.write   = sbpipe_write,
+	.poll    = sbpipe_poll,
 };
 
 static int __init sbpipe_init(void)
